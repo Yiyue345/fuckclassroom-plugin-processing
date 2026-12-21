@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
 from fuckclassroom.core.plugins import PluginServiceError
@@ -19,10 +19,13 @@ def build_router(context) -> APIRouter:
 
     @router.post("/courses/{course_id}/lessons/{lesson_id}/extract")
     def extract_lesson(request: Request, course_id: str, lesson_id: str) -> Response:
-        task = start_extraction(
-            context, course_id, lesson_id, run_ocr=context.registry.is_enabled("ocr"),
-            auto_open_result=context.config.auto_open_outputs_after_extract,
-        )
+        try:
+            task = start_extraction(
+                context, course_id, lesson_id, run_ocr=context.registry.is_enabled("ocr"),
+                auto_open_result=context.config.auto_open_outputs_after_extract,
+            )
+        except ExtractionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return task_started_response(request, task, lesson_outputs_url(course_id, lesson_id))
 
     @router.get(

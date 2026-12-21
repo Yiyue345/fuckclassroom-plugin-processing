@@ -246,6 +246,7 @@ def lesson_outputs_url(course_id, lesson_id):
 def start_extraction(context, course_id, lesson_id, *, run_ocr, auto_open_result, validate_paths=False):
     services = context.services
     extraction = services.get("extraction_service")
+    label = extraction.validate_extraction_paths(course_id, lesson_id)
     result_url = lesson_outputs_url(course_id, lesson_id)
     options = {"validate_paths": True} if validate_paths else {}
 
@@ -254,7 +255,7 @@ def start_extraction(context, course_id, lesson_id, *, run_ocr, auto_open_result
         return result_url
 
     task = services.get("task_manager").start(
-        "提取文字", worker, auto_open_result=auto_open_result,
+        f"提取文字 · {label}", worker, auto_open_result=auto_open_result,
     )
     record_processing_task(context, task.id)
     return task
@@ -332,7 +333,9 @@ def start_batch_extraction(context, items: list[tuple[str, str, str]], *, run_oc
             progress(100, f"批量提取完成（{succeeded}/{total} 课次）")
         return last_result_url
 
-    title = f"批量提取文字（{total} 课次）"
+    preview = "、".join(label for _, _, label in items[:2])
+    suffix = f" 等 {total} 课次" if total > 2 else ""
+    title = f"批量提取文字 · {preview}{suffix}"
     task = services.get("task_manager").start(title, worker, auto_open_result=False)
     task_id_holder.append(task.id)
     if tracker is not None:

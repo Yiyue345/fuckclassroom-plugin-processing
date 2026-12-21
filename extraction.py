@@ -20,7 +20,7 @@ from fuckclassroom.auth.webvpn_storage import _locked_storage_file
 from fuckclassroom.core.atomic import atomic_write_text
 from fuckclassroom.core.config import AppConfig
 from fuckclassroom.core.plugins import PluginServiceError
-from fuckclassroom.plugins.pipeline_errors import ExtractionError, LessonNotFound, SummarySourceChanged, SummarySourceMissing
+from fuckclassroom.plugins.pipeline_errors import ExtractionError, LessonNotFound, PipelineConflict, SummarySourceChanged, SummarySourceMissing
 
 OUTPUT_NAMES = ("transcript.md", "ppt_ocr.md", "combined.md", "summary.md")
 _DESKTOP_OUTPUT_NAMES = (*OUTPUT_NAMES, "local_transcript.txt")
@@ -130,6 +130,20 @@ class LessonExtractionService:
             return None, None
         return service.ocr_image, service.can_ocr
 
+    @staticmethod
+    def has_real_transcript(path: Path) -> bool:
+        if path.is_symlink() or not path.is_file():
+            return False
+        try:
+            with path.open(encoding="utf-8-sig") as stream:
+                for line in stream:
+                    body = line.strip()
+                    if body and not body.startswith("# "):
+                        return body not in {"（本课次暂无可用的可信转写）", "（无内容）"}
+        except (OSError, UnicodeError):
+            return False
+        return False
+
     def extract_lesson(
         self,
         course_id: str,
@@ -141,6 +155,7 @@ class LessonExtractionService:
     ) -> ExtractionResult:
         _report(progress, 5, "正在读取课次信息")
         detail, lesson = self.get_lesson(course_id, lesson_id)
+        require_recording(lesson)
         work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
         output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
         if validate_paths:
@@ -151,33 +166,33 @@ class LessonExtractionService:
         warnings: list[str] = []
         transcript_path = output_dir / "transcript.md"
         transcript_text = ""
-        video_resource = _find_resource(lesson, "video")
         platform_transcript = _find_resource(lesson, "transcript")
-        need_platform_fallback = not bool(video_resource and video_resource.url)
+        need_platform_fallback = False
 
-        if video_resource is not None and video_resource.url:
-            _report(progress, 10, "检测到课堂录像，优先使用本地语音转写")
-            _task_log(
-                progress,
-                "检测到课堂录像：平台转写不作为主文本，本次优先使用本地 Whisper。",
-                "info",
+        _report(progress, 10, "检测到课堂录像，优先使用本地语音转写")
+        _task_log(
+            progress,
+            "检测到课堂录像：平台转写不作为主文本，本次优先使用本地 Whisper。",
+            "info",
+        )
+        try:
+            def asr_progress(value: int, message: str) -> None:
+                _report(progress, 10 + int(value * 0.42), message)
+
+            transcript_path = self._transcribe_lesson(
+                detail,
+                lesson,
+                progress=asr_progress,
+                course_id=course_id,
             )
-            try:
-                def asr_progress(value: int, message: str) -> None:
-                    _report(progress, 10 + int(value * 0.42), message)
-
-                transcript_path = self._transcribe_lesson(
-                    detail,
-                    lesson,
-                    progress=asr_progress,
-                    course_id=course_id,
-                )
-                transcript_text = transcript_path.read_text(encoding="utf-8")
-            except PluginServiceError as exc:
-                warning = f"本地语音转写失败，尝试平台转写兜底：{exc}"
-                warnings.append(warning)
-                _task_log(progress, warning, "warning")
-                need_platform_fallback = True
+            transcript_text = transcript_path.read_text(encoding="utf-8")
+        except PluginServiceError as exc:
+            if platform_transcript is None:
+                raise ExtractionError(f"本地语音转写失败：{exc}") from exc
+            warning = f"本地语音转写失败，尝试平台转写兜底：{exc}"
+            warnings.append(warning)
+            _task_log(progress, warning, "warning")
+            need_platform_fallback = True
 
         if need_platform_fallback and platform_transcript is not None:
             _report(progress, 12, "正在检查平台转写兜底")
@@ -202,7 +217,7 @@ class LessonExtractionService:
                     )
                     _task_log(progress, f"平台转写兜底通过质量检查：{reason}", "warning")
                 else:
-                    warning = f"平台转写已拒绝，改用空转写占位：{reason}"
+                    warning = f"平台转写已拒绝：{reason}"
                     warnings.append(warning)
                     _task_log(progress, warning, "warning")
             except (
@@ -214,15 +229,9 @@ class LessonExtractionService:
                 warning = f"平台转写兜底不可用：{exc}"
                 warnings.append(warning)
                 _task_log(progress, warning, "warning")
-        elif need_platform_fallback and platform_transcript is None:
-            warning = "本课次没有可用录像，平台也未提供可信转写。"
-            warnings.append(warning)
-            _task_log(progress, warning, "warning")
 
         if not transcript_text.strip():
-            transcript_path.write_text(
-                _section("语音转写", "（本课次暂无可用的可信转写）"), encoding="utf-8"
-            )
+            raise ExtractionError(warnings[-1] if warnings else "未提取到转写内容")
 
         ppt_text_path = output_dir / "ppt_ocr.md"
         ppt_text = ""
@@ -451,6 +460,8 @@ class LessonExtractionService:
                 force=force,
                 duration_hint_seconds=refreshed_lesson.duration_seconds,
             )
+        if not result.text.strip():
+            raise PluginServiceError("录像中未识别到语音")
         transcript_path = output_dir / "transcript.md"
         transcript_path.write_text(
             _section("本地语音转写", result.text), encoding="utf-8"
@@ -493,11 +504,13 @@ class LessonExtractionService:
         detail = self._classroom_service().get_course_detail(course_id)
         return detail, _find_lesson(detail, lesson_id)
 
-    def validate_extraction_paths(self, course_id: str, lesson_id: str) -> None:
+    def validate_extraction_paths(self, course_id: str, lesson_id: str) -> str:
         detail, lesson = self.get_lesson(course_id, lesson_id)
+        require_recording(lesson)
         output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
         work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
         self._validate_extraction_paths(work_dir, output_dir)
+        return lesson_label(detail, lesson)
 
     def _validate_extraction_paths(self, work_dir: Path, output_dir: Path) -> None:
         for name in (*OUTPUT_NAMES, "local_transcript.txt", "local_transcript.docx"):
@@ -532,6 +545,7 @@ class LessonExtractionService:
             }
         return {
             "course_id": course_id, "course_title": detail.course.title,
+            "has_video": has_recording(lesson),
             "lesson_id": lesson_id, "lesson_title": lesson.title, "outputs": outputs,
         }
 
@@ -1014,12 +1028,27 @@ def _find_lesson(detail: CourseDetailLike, lesson_id: str) -> LessonLike:
     return lesson
 
 
+def lesson_label(detail: CourseDetailLike, lesson: LessonLike) -> str:
+    course = detail.course.title or getattr(detail.course, "id", "未命名课程")
+    return f"{course} · {lesson.title or lesson.id}"
+
+
+def has_recording(lesson: LessonLike) -> bool:
+    return _find_resource(lesson, "video") is not None
+
+
+def require_recording(lesson: LessonLike) -> None:
+    if not has_recording(lesson):
+        raise PipelineConflict(f"{lesson.title} 暂无录像，请在录像发布后刷新重试")
+
+
 def _find_resource(lesson: LessonLike, kind: str) -> LessonResourceLike | None:
     return next(
         (
             resource
             for resource in lesson.resources
             if resource.kind == kind and resource.is_downloadable
+            and (kind != "video" or (resource.url or "").strip())
         ),
         None,
     )

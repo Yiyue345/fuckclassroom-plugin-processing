@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from fuckclassroom.core.plugins import PluginServiceError
 from fuckclassroom.plugins.pipeline_errors import PipelineConflict
 from fuckclassroom.plugins.rpc import PluginRpcError, PluginRpcInvalidParams
-from .extraction import OUTPUT_NAMES, ExtractionError, LessonNotFound, SummarySourceMissing, _find_lesson
+from .extraction import OUTPUT_NAMES, ExtractionError, LessonNotFound, SummarySourceMissing, _find_lesson, has_recording, lesson_label, require_recording
 from .services import (
     get_batch_snapshot,
     get_latest_batch_task_id,
@@ -169,19 +169,6 @@ def list_courses(context, term_id=None, refresh=False):
     }
 
 
-_EMPTY_TRANSCRIPT_MARKER = "（本课次暂无可用的可信转写）"
-
-
-def _has_real_transcript(path) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        content = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    return bool(content) and _EMPTY_TRANSCRIPT_MARKER not in content
-
-
 def list_lessons(context, course_id, refresh=False):
     if not _is_logged_in(context):
         raise PipelineConflict("请先登录课程录播")
@@ -196,9 +183,9 @@ def list_lessons(context, course_id, refresh=False):
     for lesson in detail.lessons:
         output_dir = extraction._lesson_dir(context.config.outputs_dir, detail, lesson)
         output_files = [name for name in OUTPUT_NAMES if (output_dir / name).is_file()]
-        has_video = any(r.kind == "video" and bool(r.url) for r in lesson.resources)
+        has_video = has_recording(lesson)
         has_ppt = any(r.kind == "ppt" for r in lesson.resources)
-        has_transcript = _has_real_transcript(output_dir / "transcript.md")
+        has_transcript = extraction.has_real_transcript(output_dir / "transcript.md")
         lessons.append({
             "id": lesson.id,
             "title": lesson.title,
@@ -227,8 +214,6 @@ def extract(context, course_id, lesson_id, run_ocr=None):
     ocr_enabled = context.registry.is_enabled("ocr")
     if run_ocr and not ocr_enabled:
         raise PipelineConflict("OCR 插件未启用")
-    extraction = context.services.get("extraction_service")
-    extraction.validate_extraction_paths(course_id, lesson_id)
     task = start_extraction(
         context, course_id, lesson_id,
         run_ocr=ocr_enabled if run_ocr is None else run_ocr,
@@ -266,11 +251,11 @@ def batch_extract(context, items, run_ocr=None):
             detail = classroom.get_course_detail(cid)
             details_cache[cid] = detail
         lesson = _find_lesson(detail, lid)
+        require_recording(lesson)
         work_dir = extraction._lesson_dir(context.config.downloads_dir, detail, lesson)
         output_dir = extraction._lesson_dir(context.config.outputs_dir, detail, lesson)
         extraction._validate_extraction_paths(work_dir, output_dir)
-        label = f"{detail.course.title} · {lesson.title}" if detail.course.title else lesson.title
-        validated.append((cid, lid, label))
+        validated.append((cid, lid, lesson_label(detail, lesson)))
 
     task = start_batch_extraction(
         context,
