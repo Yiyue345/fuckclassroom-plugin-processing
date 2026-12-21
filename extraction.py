@@ -3,11 +3,10 @@ from __future__ import annotations
 import hashlib
 import html
 import io
-import json
 import math
+import os
 import posixpath
 import re
-import tempfile
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
@@ -17,12 +16,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from fuckclassroom.auth.webvpn_storage import _locked_storage_file
+from fuckclassroom.core.atomic import atomic_write_text
 from fuckclassroom.core.config import AppConfig
 from fuckclassroom.core.plugins import PluginServiceError
+from fuckclassroom.plugins.pipeline_errors import ExtractionError, LessonNotFound, SummarySourceChanged, SummarySourceMissing
 
-
-class ExtractionError(RuntimeError):
-    pass
+OUTPUT_NAMES = ("transcript.md", "ppt_ocr.md", "combined.md", "summary.md")
+_DESKTOP_OUTPUT_NAMES = (*OUTPUT_NAMES, "local_transcript.txt")
 
 
 ProgressCallback = Callable[[int, str], None]
@@ -127,12 +128,7 @@ class LessonExtractionService:
         service = self._optional_service("ocr_service")
         if service is None:
             return None, None
-        recognize = getattr(service, "ocr_image", None)
-        check = getattr(service, "can_ocr", None)
-        # A half-initialized provider is unavailable, not an empty OCR result.
-        if not callable(recognize) or not callable(check):
-            return None, None
-        return recognize, check
+        return service.ocr_image, service.can_ocr
 
     def extract_lesson(
         self,
@@ -140,12 +136,15 @@ class LessonExtractionService:
         lesson_id: str,
         run_ocr: bool = True,
         progress: ProgressCallback | None = None,
+        *,
+        validate_paths: bool = False,
     ) -> ExtractionResult:
         _report(progress, 5, "正在读取课次信息")
-        detail = self._classroom_service().get_course_detail(course_id)
-        lesson = _find_lesson(detail, lesson_id)
+        detail, lesson = self.get_lesson(course_id, lesson_id)
         work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
         output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
+        if validate_paths:
+            self._validate_extraction_paths(work_dir, output_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -171,6 +170,7 @@ class LessonExtractionService:
                     detail,
                     lesson,
                     progress=asr_progress,
+                    course_id=course_id,
                 )
                 transcript_text = transcript_path.read_text(encoding="utf-8")
             except PluginServiceError as exc:
@@ -227,9 +227,6 @@ class LessonExtractionService:
         ppt_text_path = output_dir / "ppt_ocr.md"
         ppt_text = ""
         ppt_warnings: list[str] = []
-        ocr_details: dict[str, int] = {}
-        ocr_state = "skipped"
-        ocr_message = ""
         ppt_resource = _find_resource(lesson, "ppt")
 
         if ppt_resource is not None:
@@ -297,29 +294,7 @@ class LessonExtractionService:
                     ocr_workers=self.config.ocr_workers,
                     cancel_check=cancel_check if callable(cancel_check) else None,
                     event_log=lambda message, level="info": _task_log(progress, message, level),
-                    diagnostics=ocr_details,
                 )
-                referenced = ocr_details.get("referenced", 0)
-                attempted = ocr_details.get("attempted", 0)
-                extracted = ocr_details.get("recognized", 0)
-                failed = ocr_details.get("failed", 0)
-                if not referenced:
-                    ocr_state = "no_images"
-                    ocr_message = "课件未发现可识别的图片；已提取可用的 PPT 原生文本。"
-                elif not can_ocr:
-                    ocr_state = "skipped"
-                    reason = ppt_warnings[0] if ppt_warnings else "OCR 尚未就绪"
-                    ocr_message = f"检测到 {referenced} 张课件图片，但未执行 OCR。{reason}"
-                elif failed:
-                    ocr_state = "partial"
-                    ocr_message = f"OCR 部分成功：已尝试 {attempted} 张，提取文本 {extracted} 张，失败 {failed} 张。"
-                elif not extracted:
-                    ocr_state = "empty"
-                    ocr_message = f"已尝试 OCR {attempted} 张，但未识别到有效文字；可更换 OCR 引擎后重新识别。"
-                else:
-                    ocr_state = "completed"
-                    ocr_message = f"OCR 已完成：已尝试 {attempted} 张，其中 {extracted} 张识别到文字。"
-
                 if can_ocr:
                     with ocr_stats_lock:
                         cache_hits = ocr_stats["cache_hits"]
@@ -334,26 +309,18 @@ class LessonExtractionService:
                     _task_log(progress, warning, "warning")
             except (
                 PluginServiceError,
-                ExtractionError,
                 OSError,
                 zipfile.BadZipFile,
                 ET.ParseError,
             ) as exc:
-                ocr_state = "failed"
-                ocr_message = f"课件处理失败：{exc}。请查看任务日志，检查课件格式和 OCR 依赖后重试。"
-                ppt_warnings.append(ocr_message)
-                _task_log(progress, ocr_message, "error")
+                warning = f"课件提取失败：{exc}"
+                ppt_warnings.append(warning)
+                _task_log(progress, warning, "warning")
         else:
-            ocr_state = "no_ppt"
-            ocr_message = "本课次没有可用 PPT，无需执行 OCR。"
-            ppt_warnings.append(ocr_message)
-            _task_log(progress, ocr_message, "info")
+            warning = "本课次没有可用 PPT，已跳过课件文字提取。"
+            ppt_warnings.append(warning)
+            _task_log(progress, warning, "warning")
 
-        if ocr_state in {"skipped", "partial", "empty", "no_images"} and ocr_message:
-            if ocr_state in {"empty", "no_images"}:
-                ppt_warnings.append(ocr_message)
-            _task_log(progress, f"OCR 任务结论：{ocr_message}", "warning" if ocr_state in {"skipped", "partial"} else "info")
-        _write_ocr_status(output_dir, ocr_state, ocr_message, ocr_details)
         warnings.extend(ppt_warnings)
         warning_text = "\n".join(f"- {item}" for item in ppt_warnings)
         ppt_body = ppt_text
@@ -374,12 +341,11 @@ class LessonExtractionService:
                 f"- {item}" for item in warnings
             )
         combined_path = output_dir / "combined.md"
-        combined_path.write_text(combined_text, encoding="utf-8")
-
-        # combined.md has just changed, so any previous summary is stale until it is
-        # regenerated from the new video transcript + PPT text.
         summary_path = output_dir / "summary.md"
-        summary_path.unlink(missing_ok=True)
+        with _locked_storage_file(combined_path):
+            summary_path.unlink(missing_ok=True)
+            atomic_write_text(combined_path, combined_text)
+            _, source_version = _read_summary_source(combined_path)
         has_source_text = bool(transcript_text.strip() or ppt_text.strip())
         ai_summary = self._ai_summary_service()
         if self.config.auto_summarize_after_extract and ai_summary is not None:
@@ -398,11 +364,10 @@ class LessonExtractionService:
                 )
                 try:
                     summary = ai_summary.summarize_course_text(combined_text)
-                    summary_path.write_text(
-                        _section("AI 课程总结", summary),
-                        encoding="utf-8",
-                    )
+                    _publish_summary(combined_path, source_version, summary)
                     _task_log(progress, "AI 自动总结已写入 summary.md", "info")
+                except SummarySourceChanged as exc:
+                    _task_log(progress, str(exc), "warning")
                 except (PluginServiceError, OSError, ValueError) as exc:
                     warning = f"AI 自动总结失败：{exc}"
                     warnings.append(warning)
@@ -438,8 +403,7 @@ class LessonExtractionService:
         force: bool = False,
     ) -> Path:
         _report(progress, 5, "正在读取课次信息")
-        detail = self._classroom_service().get_course_detail(course_id)
-        lesson = _find_lesson(detail, lesson_id)
+        detail, lesson = self.get_lesson(course_id, lesson_id)
         return self._transcribe_lesson(detail, lesson, progress=progress, force=force)
 
     def _transcribe_lesson(
@@ -449,6 +413,7 @@ class LessonExtractionService:
         progress: ProgressCallback | None = None,
         *,
         force: bool = False,
+        course_id: str | None = None,
     ) -> Path:
         video_resource = _find_resource(lesson, "video")
         if video_resource is None or not video_resource.url:
@@ -460,205 +425,138 @@ class LessonExtractionService:
         transcription = self._transcription_service()
         if transcription is None:
             raise PluginServiceError("本地语音转写插件未启用")
-        result = transcription.transcribe_url(
-            video_resource.url,
-            cache_path,
-            progress=progress,
-            force=force,
-            duration_hint_seconds=lesson.duration_seconds,
-        )
-        transcript_path = output_dir / "transcript.md"
-        _atomic_text(transcript_path, _section("本地语音转写", result.text))
-        return transcript_path
-
-    def regenerate_transcript(
-        self,
-        course_id: str,
-        lesson_id: str,
-        progress: ProgressCallback | None = None,
-    ) -> Path:
-        """Rerun Whisper with current settings, ignoring the saved transcript."""
-        _report(progress, 5, "准备使用当前语音模型重新转写")
-        detail = self._classroom_service().get_course_detail(course_id)
-        lesson = _find_lesson(detail, lesson_id)
-        if self._transcription_service() is None:
-            raise PluginServiceError("请先启用语音转写插件并在设置中选择模型")
-
-        # Scale Whisper's 0-100 progress into this composite job's 5-90
-        # range so rebuilding combined output never moves the bar backwards.
-        def asr_progress(value: int, message: str) -> None:
-            _report(progress, 5 + int(value * 0.85), message)
-
-        transcript_path = self._transcribe_lesson(
-            detail, lesson, progress=asr_progress, force=True,
-        )
-        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
-        self._rebuild_combined_after_regeneration(output_dir, detail, lesson, progress)
-        _report(progress, 100, "重新转写完成，合并文本已更新")
-        return transcript_path
-
-    def regenerate_ppt_ocr(
-        self,
-        course_id: str,
-        lesson_id: str,
-        progress: ProgressCallback | None = None,
-    ) -> Path:
-        """Rerun PPT OCR using the current engine, bypassing OCR text caches."""
-        _report(progress, 5, "准备使用当前 OCR 引擎重新识别")
-        detail = self._classroom_service().get_course_detail(course_id)
-        lesson = _find_lesson(detail, lesson_id)
-        ppt_resource = _find_resource(lesson, "ppt")
-        if ppt_resource is None:
-            raise ExtractionError("本课次没有可用的 PPT 课件")
-        ocr_service = self._optional_service("ocr_service", self._legacy_ocr)
-        if ocr_service is None:
-            raise PluginServiceError("请先启用 PPT OCR 插件并在设置中选择识别引擎")
-        warnings: list[str] = []
-        if not ocr_service.can_ocr(warnings):
-            raise ExtractionError("OCR 引擎不可用：" + ("；".join(warnings) or "请检查相关依赖"))
-
-        work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
-        work_dir.mkdir(parents=True, exist_ok=True)
-        ppt_path, _ = self._download_export(course_id, lesson_id, "ppt", work_dir)
-        statistics = {"cache_hits": 0, "inferences": 0}
-        statistics_lock = threading.Lock()
-        ocr_details: dict[str, int] = {}
-
-        def recognize(data: bytes, name: str) -> str:
-            return ocr_service.ocr_image(
-                data, name, stats=statistics, stats_lock=statistics_lock, force=True,
+        try:
+            result = transcription.transcribe_url(
+                video_resource.url,
+                cache_path,
+                progress=progress,
+                force=force,
+                duration_hint_seconds=lesson.duration_seconds,
             )
-
-        def report(done: int, total: int, name: str) -> None:
-            percent = 15 + int((done / max(1, total)) * 75)
-            _report(progress, percent, f"重新识别 PPT 图片 {done}/{total}：{name}")
-
-        cancel = getattr(progress, "raise_if_cancelled", None)
-        body, failures = extract_pptx_text(
-            ppt_path,
-            recognize,
-            self.config.ocr_max_images,
-            progress=report,
-            ocr_workers=self.config.ocr_workers,
-            cancel_check=cancel if callable(cancel) else None,
-            event_log=lambda message, level="info": _task_log(progress, message, level),
-            diagnostics=ocr_details,
+        except PluginServiceError:
+            cid = course_id or getattr(detail.course, "id", "")
+            refresh = getattr(self.classroom, "refresh_course_detail", None)
+            if not cid or not callable(refresh):
+                raise
+            _task_log(progress, "录像链接可能已过期，正在刷新课次链接后重试本地转写", "warning")
+            refreshed_detail = refresh(cid)
+            refreshed_lesson = _find_lesson(refreshed_detail, lesson.id)
+            refreshed_video = _find_resource(refreshed_lesson, "video")
+            if refreshed_video is None or not refreshed_video.url:
+                raise
+            result = transcription.transcribe_url(
+                refreshed_video.url,
+                cache_path,
+                progress=progress,
+                force=force,
+                duration_hint_seconds=refreshed_lesson.duration_seconds,
+            )
+        transcript_path = output_dir / "transcript.md"
+        transcript_path.write_text(
+            _section("本地语音转写", result.text), encoding="utf-8"
         )
-        if any("OCR 失败" in message for message in failures):
-            # Do not silently replace the last good OCR document with a
-            # partial or empty result when a model/engine is broken.
-            raise ExtractionError("重新 OCR 有图片识别失败，已保留旧结果：" + "；".join(failures[:3]))
-        for message in failures:
-            _task_log(progress, message, "warning")
-        _task_log(
-            progress,
-            f"重新 OCR：缓存命中 {statistics['cache_hits']} 张，实际推理 {statistics['inferences']} 张",
-            "info",
-        )
-        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = output_dir / "ppt_ocr.md"
-        _atomic_text(output_path, _section("课件 OCR", body))
-        attempted = ocr_details.get("attempted", 0)
-        recognized = ocr_details.get("recognized", 0)
-        state = "completed" if recognized else "empty" if attempted else "no_images"
-        message = (
-            f"重新 OCR 已完成：处理 {attempted} 张，识别到文字 {recognized} 张。"
-            if state == "completed" else
-            f"重新 OCR 已处理 {attempted} 张，未识别到文字；请检查引擎选择。"
-            if state == "empty" else
-            "课件中没有图片可供 OCR；已保留原生 PPT 文本。"
-        )
-        _write_ocr_status(output_dir, state, message, ocr_details)
-        _task_log(progress, f"OCR 任务结论：{message}", "info")
-        self._rebuild_combined_after_regeneration(output_dir, detail, lesson, progress)
-        _report(progress, 100, "PPT 重新 OCR 完成，合并文本已更新")
-        return output_path
-
-    def _rebuild_combined_after_regeneration(
-        self,
-        output_dir: Path,
-        detail: CourseDetailLike,
-        lesson: LessonLike,
-        progress: ProgressCallback | None,
-    ) -> None:
-        """Update combined output and invalidate summaries after fresh source text."""
-        transcript = output_dir / "transcript.md"
-        ppt_text = output_dir / "ppt_ocr.md"
-        sections = [
-            f"# {detail.course.title} - {lesson.title}",
-        ]
-        for path in (transcript, ppt_text):
-            if path.exists():
-                sections.append(path.read_text(encoding="utf-8"))
-        _report(progress, 94, "正在更新合并文本")
-        _atomic_text(output_dir / "combined.md", "\n\n".join(sections))
-        (output_dir / "summary.md").unlink(missing_ok=True)
-        _task_log(progress, "源文本已更新，旧 AI 总结失效，可手动重新生成。", "info")
+        return transcript_path
 
     def summarize_lesson(
         self,
         course_id: str,
         lesson_id: str,
         progress: ProgressCallback | None = None,
+        *,
+        validate_path: bool = False,
     ) -> Path:
         _report(progress, 10, "正在读取课次信息")
-        detail = self._classroom_service().get_course_detail(course_id)
-        lesson = _find_lesson(detail, lesson_id)
-        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
-        combined_path = output_dir / "combined.md"
-        if not combined_path.exists():
-            raise ExtractionError("请先提取文字，再生成总结")
+        combined_path = self.summary_source(course_id, lesson_id, validate_path=validate_path)
         _report(progress, 35, "正在读取合并文本")
-        combined_text = combined_path.read_text(encoding="utf-8")
+        with _locked_storage_file(combined_path):
+            source, source_version = _read_summary_source(combined_path)
+        combined_text = source.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         ai_summary = self._ai_summary_service()
         if ai_summary is None:
             raise ExtractionError("AI 总结插件未启用")
         _report(progress, 55, "正在请求 AI 生成总结")
         summary = ai_summary.summarize_course_text(combined_text)
-        summary_path = output_dir / "summary.md"
         _report(progress, 90, "正在写入总结")
-        summary_path.write_text(_section("AI 课程总结", summary), encoding="utf-8")
+        summary_path = _publish_summary(combined_path, source_version, summary)
         _report(progress, 100, "AI 总结完成")
         return summary_path
 
-    def get_ocr_status(self, course_id: str, lesson_id: str) -> dict[str, Any]:
-        """Read a persisted OCR outcome; provide a safe fallback for older results."""
-        detail = self._classroom_service().get_course_detail(course_id)
-        lesson = _find_lesson(detail, lesson_id)
-        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
-        path = output_dir / "ocr_status.json"
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(payload, dict) and payload.get("state") in {
-                "completed", "partial", "empty", "skipped", "failed", "no_images", "no_ppt"
-            }:
-                return payload
-        except (OSError, ValueError, TypeError):
-            pass
-        # Old results predate ocr_status.json; never label an explicit skip
-        # warning as successful merely because ppt_ocr.md exists.
-        prior = output_dir / "ppt_ocr.md"
-        try:
-            content = prior.read_text(encoding="utf-8")
-        except OSError:
-            return {}
-        if "未执行 OCR" in content or "已跳过 OCR" in content:
-            return {"state": "skipped", "message": "历史课件结果提示 OCR 未执行。请检查插件状态和任务日志。"}
-        if "OCR 失败" in content or "课件提取失败" in content:
-            return {"state": "partial", "message": "历史课件结果中包含 OCR 失败提示；请查看任务日志。"}
-        return {"state": "unknown", "message": "旧结果没有单独记录 OCR 执行状态，无法确认图片是否实际识别。"}
-
     def get_existing_outputs(self, course_id: str, lesson_id: str) -> dict[str, str]:
-        detail = self._classroom_service().get_course_detail(course_id)
-        lesson = _find_lesson(detail, lesson_id)
+        detail, lesson = self.get_lesson(course_id, lesson_id)
         output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
-        result: dict[str, str] = {}
-        for name in ("transcript.md", "ppt_ocr.md", "combined.md", "summary.md"):
+        return {
+            path.name: content
+            for path, content, _ in self._read_output_files(output_dir, OUTPUT_NAMES)
+        }
+
+    def get_lesson(self, course_id: str, lesson_id: str):
+        detail = self._classroom_service().get_course_detail(course_id)
+        return detail, _find_lesson(detail, lesson_id)
+
+    def validate_extraction_paths(self, course_id: str, lesson_id: str) -> None:
+        detail, lesson = self.get_lesson(course_id, lesson_id)
+        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
+        work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
+        self._validate_extraction_paths(work_dir, output_dir)
+
+    def _validate_extraction_paths(self, work_dir: Path, output_dir: Path) -> None:
+        for name in (*OUTPUT_NAMES, "local_transcript.txt", "local_transcript.docx"):
+            self._output_relative_path(output_dir / name)
+        if not work_dir.resolve().is_relative_to(self.config.downloads_dir.resolve()):
+            raise ExtractionError("课次下载路径非法")
+
+    def summary_source(self, course_id: str, lesson_id: str, *, validate_path: bool = False) -> Path:
+        detail, lesson = self.get_lesson(course_id, lesson_id)
+        combined_path = self._lesson_dir(self.config.outputs_dir, detail, lesson) / "combined.md"
+        if validate_path:
+            self._output_relative_path(combined_path)
+            self._output_relative_path(combined_path.with_name("summary.md"))
+        source_exists = combined_path.is_file() if validate_path else combined_path.exists()
+        if not source_exists:
+            raise SummarySourceMissing("请先提取文字，再生成总结")
+        return combined_path
+
+    def get_output_records(self, course_id: str, lesson_id: str, names=_DESKTOP_OUTPUT_NAMES) -> dict:
+        detail, lesson = self.get_lesson(course_id, lesson_id)
+        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
+        outputs = {}
+        for path, content, stat in self._read_output_files(output_dir, names, with_metadata=True):
+            if path.name == "summary.md" and (key := self.config.ai_api_key):
+                content = content.replace(key, "[已隐藏]")
+            outputs[path.name] = {
+                "markdown" if path.suffix == ".md" else "text": content,
+                "relative_path": path.relative_to(self.config.outputs_dir).as_posix(),
+                "root": "outputs",
+                "size_bytes": stat.st_size,
+                "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+            }
+        return {
+            "course_id": course_id, "course_title": detail.course.title,
+            "lesson_id": lesson_id, "lesson_title": lesson.title, "outputs": outputs,
+        }
+
+    def _read_output_files(self, output_dir, names, *, with_metadata=False):
+        for name in names:
             path = output_dir / name
-            if path.exists():
-                result[name] = path.read_text(encoding="utf-8")
-        return result
+            if not path.exists():
+                continue
+            if with_metadata:
+                self._output_relative_path(path)
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    content = stream.read()
+                    stat = os.fstat(stream.fileno()) if with_metadata else None
+            except FileNotFoundError:
+                if not with_metadata:
+                    raise
+                continue
+            yield path, content, stat
+
+    def _output_relative_path(self, path):
+        root = self.config.outputs_dir
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise ExtractionError("课次输出路径非法")
+        return path.relative_to(root).as_posix()
 
     def _download_export(self, course_id: str, lesson_id: str, kind: str, work_dir: Path) -> tuple[Path, bool]:
         target = self._classroom_service().get_lesson_export_target(course_id, lesson_id, kind)
@@ -695,6 +593,26 @@ class LessonExtractionService:
         return root / _safe_path(detail.course.title) / _safe_path(lesson.title)
 
 
+def _read_summary_source(path: Path) -> tuple[bytes, tuple[bytes, int]]:
+    with path.open("rb") as source:
+        content = source.read()
+        modified = os.fstat(source.fileno()).st_mtime_ns
+    return content, (hashlib.sha256(content).digest(), modified)
+
+
+def _publish_summary(path: Path, source_version: tuple[bytes, int], summary: str) -> Path:
+    summary_path = path.with_name("summary.md")
+    with _locked_storage_file(path):
+        try:
+            _, current_version = _read_summary_source(path)
+        except FileNotFoundError:
+            current_version = None
+        if current_version != source_version:
+            raise SummarySourceChanged("合并文本已更新，已丢弃过期的 AI 总结")
+        atomic_write_text(summary_path, _section("AI 课程总结", summary))
+    return summary_path
+
+
 def _resolve_ocr_availability(
     run_ocr: bool,
     can_ocr_check: Callable[[list[str]], bool] | None,
@@ -702,30 +620,17 @@ def _resolve_ocr_availability(
     progress: ProgressCallback | None = None,
 ) -> bool:
     if not run_ocr:
-        warning = "PPT OCR 插件未启用，未执行图片 OCR。请到「插件管理」启用 PPT OCR，然后点击「重新 OCR」。"
-        warnings.append(warning)
-        _task_log(progress, warning, "warning")
         return False
     if can_ocr_check is None:
-        warning = "PPT OCR 已启用，但识别服务未注册或未就绪；可重新启用插件或重启程序后重试。"
+        warnings.append("OCR 插件未启用，已跳过课件图片识别。")
+        return False
+    try:
+        return bool(can_ocr_check(warnings))
+    except PluginServiceError as exc:
+        warning = f"OCR 插件不可用，已跳过：{exc}"
         warnings.append(warning)
         _task_log(progress, warning, "warning")
         return False
-    try:
-        available = bool(can_ocr_check(warnings))
-    except Exception as exc:
-        warning = f"OCR 引擎初始化或可用性检查异常（{type(exc).__name__}）：{exc}"
-        warnings.append(warning)
-        _task_log(progress, warning, "error")
-        return False
-    if not available:
-        if not warnings:
-            warnings.append("OCR 引擎不可用，请检查「设置 → PPT OCR」中的引擎和运行依赖。")
-        for warning in warnings:
-            _task_log(progress, f"OCR 前置检查未通过：{warning}", "warning")
-        return False
-    _task_log(progress, "OCR 前置检查通过，已准备调用图片识别引擎。", "info")
-    return True
 
 
 def extract_docx_text(path: Path) -> str:
@@ -789,7 +694,6 @@ def extract_pptx_text(
     ocr_workers: int = 1,
     cancel_check: CancelCheck | None = None,
     event_log: Callable[[str, str], None] | None = None,
-    diagnostics: dict[str, int] | None = None,
 ) -> tuple[str, list[str]]:
     lines: list[str] = []
     warnings: list[str] = []
@@ -818,14 +722,8 @@ def extract_pptx_text(
             if name.startswith("ppt/media/") and _is_image_name(name)
         )
         image_names = _referenced_ppt_images(archive, slide_names, all_media_names)
-        if diagnostics is not None:
-            diagnostics.update(referenced=len(image_names), attempted=0, recognized=0, failed=0, empty=0)
-        if event_log is not None:
-            event_log(f"PPT 检测：{len(slide_names)} 页，引用图片 {len(image_names)} 张，原生文本块 {sum(bool(line.strip()) for line in lines)} 个。", "info")
         if image_names and ocr_image is None:
-            warnings.append(f"检测到 {len(image_names)} 张被幻灯片引用的图片；OCR 未启动，图片文字未提取。请查看上方跳过原因。")
-            if event_log is not None:
-                event_log(f"OCR 未启动：{len(image_names)} 张图片均未进行识别，PPT 原生文本仍会保留。", "warning")
+            warnings.append(f"课件中检测到 {len(image_names)} 张被幻灯片引用的图片，未执行 OCR。")
             return "\n\n".join(lines).strip(), warnings
 
         if ocr_image is not None and image_names:
@@ -837,8 +735,6 @@ def extract_pptx_text(
                 event_log=event_log,
                 total_media_count=len(all_media_names),
             )
-            if diagnostics is not None:
-                diagnostics["attempted"] = len(image_jobs)
 
     if ocr_image is not None and image_jobs:
         results, ocr_warnings = _run_ocr_jobs(
@@ -849,24 +745,12 @@ def extract_pptx_text(
             cancel_check=cancel_check,
         )
         warnings.extend(ocr_warnings)
-        if diagnostics is not None:
-            diagnostics["recognized"] = sum(bool(text) for _, _, text in results)
-            diagnostics["failed"] = len(ocr_warnings)
-            diagnostics["empty"] = sum(not bool(text) for _, _, text in results)
-        if event_log is not None:
-            event_log(
-                f"PPT OCR 执行统计：已尝试 {len(image_jobs)} 张，识别到文字 {sum(bool(text) for _, _, text in results)} 张，"
-                f"返回空文本 {sum(not bool(text) for _, _, text in results)} 张，出错 {len(ocr_warnings)} 张。",
-                "warning" if ocr_warnings else "info",
-            )
         for index, image_name, text in sorted(results, key=lambda item: item[0]):
             if text:
                 lines.append(f"## 图片 {index}: {Path(image_name).name}\n{text}")
 
     if not lines and not warnings:
         warnings.append("课件中没有检测到可提取的文本或图片")
-    if not image_jobs and not image_names and event_log is not None:
-        event_log("PPT 中未发现可执行 OCR 的引用图片；如有文字，已通过原生 XML 提取。", "info")
     return "\n\n".join(lines).strip(), warnings
 
 
@@ -1126,7 +1010,7 @@ def _xml_texts(root: ET.Element) -> list[str]:
 def _find_lesson(detail: CourseDetailLike, lesson_id: str) -> LessonLike:
     lesson = next((item for item in detail.lessons if item.id == lesson_id), None)
     if lesson is None:
-        raise ExtractionError("未找到指定课次")
+        raise LessonNotFound("未找到指定课次")
     return lesson
 
 
@@ -1148,42 +1032,6 @@ def _safe_path(value: str) -> str:
 
 def _is_image_name(name: str) -> bool:
     return Path(name).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
-
-
-def _write_ocr_status(
-    output_dir: Path,
-    state: str,
-    message: str,
-    diagnostics: dict[str, int],
-) -> None:
-    record = {
-        "state": state,
-        "message": message,
-        "referenced": diagnostics.get("referenced", 0),
-        "attempted": diagnostics.get("attempted", 0),
-        "recognized": diagnostics.get("recognized", 0),
-        "failed": diagnostics.get("failed", 0),
-        "empty": diagnostics.get("empty", 0),
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
-    _atomic_text(output_dir / "ocr_status.json", json.dumps(record, ensure_ascii=False, indent=2))
-
-
-def _atomic_text(path: Path, text: str) -> None:
-    """Do not truncate an existing result before the replacement is ready."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent,
-            prefix=f".{path.name}-", suffix=".tmp", delete=False,
-        ) as output:
-            temporary = Path(output.name)
-            output.write(text)
-        temporary.replace(path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def _section(title: str, body: str) -> str:

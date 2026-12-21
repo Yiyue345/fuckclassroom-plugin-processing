@@ -16,20 +16,6 @@
 
   {% if error %}<div class="notice error"><svg class="icon"><use href="/static/icons.svg#circle-alert"></use></svg><span>{{ error }}</span></div>{% endif %}
 
-  {% if not plugin_registry.is_enabled("ocr") %}
-    <div class="notice warning" data-ocr-plugin-disabled role="status">
-      <svg class="icon"><use href="/static/icons.svg#circle-alert"></use></svg>
-      <span><strong>PPT OCR 当前未启用。</strong>提取文字时仍会读取课件原生文字，但会跳过图片识别。请先到 <a href="/plugins">插件管理</a> 启用 PPT OCR，再重新提取。</span>
-    </div>
-  {% endif %}
-  {% set ocr_state = ocr_status.get("state", "unknown") %}
-  {% if ocr_status and ocr_state != "completed" %}
-    <div class="notice {{ 'error' if ocr_state == 'failed' else 'warning' if ocr_state in ['skipped', 'partial', 'empty'] else '' }}" data-ocr-result-status role="status">
-      <svg class="icon"><use href="/static/icons.svg#{{ 'circle-alert' if ocr_state in ['failed', 'skipped', 'partial'] else 'file-text' }}"></use></svg>
-      <span>{{ ocr_status.get("message", "OCR 执行状态暂不可用。") }}{% if ocr_state in ['skipped', 'failed', 'partial', 'empty'] %} 可检查 <a href="/plugins">插件管理</a>和<a href="/settings">OCR 设置</a>，然后重新执行。{% endif %}</span>
-    </div>
-  {% endif %}
-
   <div class="notice inline-task-status hidden" id="lesson-task-status" role="status" aria-live="polite">
     <svg class="icon"><use href="/static/icons.svg#refresh-cw"></use></svg>
     <div class="inline-task-body">
@@ -41,31 +27,9 @@
   <div class="output-actions">
     {% set output_url = "/courses/" ~ course_id ~ "/lessons/" ~ lesson_id ~ "/outputs" %}
     <form method="post" action="/courses/{{ course_id }}/lessons/{{ lesson_id }}/extract" data-inline-task data-task-status="#lesson-task-status" data-task-group="lesson-processing" data-task-starting="正在启动文字提取" data-task-fallback="文字提取失败" data-task-success="文字提取已完成" data-transcription-attempt data-transcription-output-url="{{ output_url }}"><button class="btn" type="submit" data-task-submit><svg class="icon"><use href="/static/icons.svg#scan-text"></use></svg>重新提取</button></form>
-    {% if plugin_registry.is_enabled("transcription") %}
-      <form method="post" action="/courses/{{ course_id }}/lessons/{{ lesson_id }}/retranscribe"
-            data-inline-task data-task-status="#lesson-task-status" data-task-group="lesson-processing"
-            data-task-starting="正在使用当前模型重新转写" data-task-fallback="重新转写失败"
-            data-task-success="重新转写完成">
-        <button class="btn" type="submit" data-task-submit title="使用当前设置的语音模型重新处理，成功后替换旧结果">
-          <svg class="icon"><use href="/static/icons.svg#refresh-cw"></use></svg>重新转写
-        </button>
-      </form>
-    {% endif %}
-    {% if plugin_registry.is_enabled("ocr") %}
-      <form method="post" action="/courses/{{ course_id }}/lessons/{{ lesson_id }}/reocr"
-            data-inline-task data-task-status="#lesson-task-status" data-task-group="lesson-processing"
-            data-task-starting="正在使用当前 OCR 引擎重新识别 PPT" data-task-fallback="重新 OCR 失败"
-            data-task-success="PPT 重新 OCR 完成">
-        <button class="btn" type="submit" data-task-submit title="使用当前设置的 OCR 引擎强制重新识别图片，不读取旧 OCR 缓存">
-          <svg class="icon"><use href="/static/icons.svg#refresh-cw"></use></svg>重新 OCR
-        </button>
-      </form>
-    {% endif %}
     {% for contribution in plugin_registry.slot_templates("processing.output.actions") %}{% include contribution %}{% endfor %}
     <a class="btn" href="/downloads"><svg class="icon"><use href="/static/icons.svg#folder"></use></svg>查看本地转写文件</a>
   </div>
-
-  <p class="output-regeneration-hint">使用设置中的当前语音模型或 OCR 引擎重新生成。任务成功后才更新源文本；旧 AI 总结会失效，需要重新生成。</p>
 
   {% if not outputs %}
     <section class="surface empty-state"><div><svg class="icon"><use href="/static/icons.svg#file-text"></use></svg><p>还没有提取结果</p></div></section>
@@ -78,7 +42,7 @@
     <section class="surface output-section"><header><h2>合并文本</h2><span class="status gray">Combined</span></header><div class="output-content"><pre>{{ outputs.get("combined.md") }}</pre></div></section>
   {% endif %}
   {% if outputs.get("ppt_ocr.md") %}
-    <section class="surface output-section"><header><h2>课件 OCR</h2><span class="status {{ 'green' if ocr_state == 'completed' else 'amber' if ocr_state in ['skipped', 'partial', 'empty'] else 'red' if ocr_state == 'failed' else 'gray' }}" data-ocr-outcome-badge><svg class="icon small"><use href="/static/icons.svg#scan-text"></use></svg>{{ {'completed': '已识别', 'partial': '部分成功', 'empty': '识别无文字', 'skipped': '未执行', 'failed': '失败', 'no_images': '无图片', 'no_ppt': '无课件', 'unknown': '状态未知'}.get(ocr_state, '状态未知') }}</span></header><div class="output-content"><pre>{{ outputs.get("ppt_ocr.md") }}</pre></div></section>
+    <section class="surface output-section"><header><h2>课件 OCR</h2><span class="status green"><svg class="icon small"><use href="/static/icons.svg#scan-text"></use></svg>OCR</span></header><div class="output-content"><pre>{{ outputs.get("ppt_ocr.md") }}</pre></div></section>
   {% endif %}
   {% if outputs.get("transcript.md") %}
     {% set transcript_text = outputs.get("transcript.md") %}

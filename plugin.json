@@ -1,10 +1,10 @@
 {
   "id": "processing",
   "name": "课次处理",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "api_version": 1,
-  "app_requires": ">=0.1,<0.3",
-  "description": "FuckClassroom 课次文字处理编排与结果页面插件。",
+  "app_requires": ">=0.3.0.dev0",
+  "description": "提取课次文字并查看、管理提取结果。",
   "requires": [
     "classroom"
   ],
@@ -20,5 +20,49 @@
   "entry": "plugin.py",
   "route_prefix": null,
   "rpc_api_version": null,
-  "rpc_permissions": []
+  "rpc_permissions": [],
+  "order": 20,
+  "ui_modes": [
+    "desktop",
+    "web"
+  ],
+  "ui": {
+    "api_version": 1,
+    "micro_slots": [
+      {
+        "icon": "file-text",
+        "id": "extract-lesson",
+        "label": "提取文字",
+        "rpc_method": "processing.extract_lesson",
+        "slot": "classroom.lesson.actions"
+      }
+    ],
+    "nav_items": [
+      {
+        "icon": "file-text",
+        "id": "outputs",
+        "label": "文字提取与输出",
+        "route": "/outputs"
+      }
+    ],
+    "page": {
+      "entry": "ui/index.html",
+      "keep_alive": false,
+      "media_capabilities": []
+    },
+    "settings_sections": [
+      {
+        "fields": [
+          {
+            "description": "",
+            "label": "提取完成后自动打开结果页",
+            "name": "auto_open_outputs_after_extract",
+            "type": "boolean"
+          }
+        ],
+        "id": "processing",
+        "label": "课次处理"
+      }
+    ]
+  }
 }
