@@ -76,6 +76,22 @@ class ExtractionResult:
     warnings: list[str]
 
 
+@dataclass(frozen=True)
+class _TranscriptStageResult:
+    path: Path
+    text: str
+    warnings: list[str]
+    reused: bool = False
+
+
+@dataclass(frozen=True)
+class _PptStageResult:
+    path: Path
+    text: str
+    warnings: list[str]
+    reused: bool = False
+
+
 @dataclass
 class _PptImageCandidate:
     order: int
@@ -144,17 +160,107 @@ class LessonExtractionService:
             return False
         return False
 
-    def extract_lesson(
+    @staticmethod
+    def has_real_ppt_ocr(path: Path, *, require_ocr: bool = True) -> bool:
+        if path.is_symlink() or not path.is_file():
+            return False
+        try:
+            content = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            return False
+        lines = content.splitlines()
+        if lines and lines[0].lstrip().startswith("# "):
+            lines = lines[1:]
+        body = "\n".join(lines).strip()
+        if not body or body == "（无内容）":
+            return False
+        reminder = ""
+        marker = "\n## 提醒\n"
+        if body.startswith("## 提醒\n"):
+            main_body = ""
+            reminder = body
+        elif marker in body:
+            main_body, reminder = body.split(marker, 1)
+        else:
+            main_body = body
+        main_body = main_body.strip()
+        if not main_body or main_body == "（无内容）":
+            return False
+        if require_ocr and reminder:
+            skip_markers = (
+                "未执行 OCR",
+                "已跳过 OCR",
+                "已跳过课件图片识别",
+                "课件提取失败",
+                "OCR 插件不可用",
+                "OCR 不可用",
+                "OCR 全部失败",
+            )
+            if any(item in reminder for item in skip_markers):
+                return False
+        return True
+
+    def _has_reusable_transcript(self, output_dir: Path) -> bool:
+        if self.has_real_transcript(output_dir / "transcript.md"):
+            return True
+        cache = output_dir / "local_transcript.txt"
+        if cache.is_symlink() or not cache.is_file():
+            return False
+        try:
+            return bool(cache.read_text(encoding="utf-8-sig").strip())
+        except (OSError, UnicodeError):
+            return False
+
+    def prefetch_audio(self, course_id, lesson_id, path, check, report):
+        service = self._transcription_service()
+        if not hasattr(service, "prefetch_audio"):
+            return None
+        detail, lesson = self.get_lesson(course_id, lesson_id)
+        video = _find_resource(lesson, "video")
+        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
+        if (
+            not video
+            or not (video.url or "").startswith(("https://", "http://"))
+            or self._has_reusable_transcript(output_dir)
+        ):
+            return None
+        check()
+        try:
+            service.prefetch_audio(video.url, path, lesson.duration_seconds, check, report)
+        except PluginServiceError:
+            refresh = getattr(self.classroom, "refresh_course_detail", None)
+            if not callable(refresh):
+                raise
+            check()
+            refreshed_detail = refresh(course_id)
+            refreshed_lesson = _find_lesson(refreshed_detail, lesson_id)
+            refreshed_video = _find_resource(refreshed_lesson, "video")
+            if not refreshed_video or not (refreshed_video.url or "").startswith(("https://", "http://")):
+                raise
+            service.prefetch_audio(
+                refreshed_video.url,
+                path,
+                refreshed_lesson.duration_seconds,
+                check,
+                report,
+            )
+        return path
+
+    def extract_transcript_stage(
         self,
         course_id: str,
         lesson_id: str,
-        run_ocr: bool = True,
-        progress: ProgressCallback | None = None,
         *,
+        progress: ProgressCallback | None = None,
+        prepared_audio: Path | None = None,
         validate_paths: bool = False,
-    ) -> ExtractionResult:
-        _report(progress, 5, "正在读取课次信息")
-        detail, lesson = self.get_lesson(course_id, lesson_id)
+        on_asr_ready: Callable[[], None] | None = None,
+        reuse_existing: bool = True,
+        detail: CourseDetailLike | None = None,
+        lesson: LessonLike | None = None,
+    ) -> _TranscriptStageResult:
+        if detail is None or lesson is None:
+            detail, lesson = self.get_lesson(course_id, lesson_id)
         require_recording(lesson)
         work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
         output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
@@ -163,30 +269,79 @@ class LessonExtractionService:
         work_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        warnings: list[str] = []
         transcript_path = output_dir / "transcript.md"
+        asr_ready_fired = False
+
+        def signal_asr_ready() -> None:
+            nonlocal asr_ready_fired
+            if on_asr_ready is not None and not asr_ready_fired:
+                asr_ready_fired = True
+                on_asr_ready()
+
+        if reuse_existing and self.has_real_transcript(transcript_path):
+            existing_text = transcript_path.read_text(encoding="utf-8")
+            _task_log(progress, "检测到已有有效语音转写 transcript.md，直接复用。", "info")
+            _report(progress, 100, "已复用现有语音转写")
+            signal_asr_ready()
+            return _TranscriptStageResult(
+                path=transcript_path,
+                text=existing_text,
+                warnings=[],
+                reused=True,
+            )
+
+        warnings: list[str] = []
         transcript_text = ""
         platform_transcript = _find_resource(lesson, "transcript")
         need_platform_fallback = False
 
-        _report(progress, 10, "检测到课堂录像，优先使用本地语音转写")
+        _report(progress, 5, "检测到课堂录像，优先使用本地语音转写")
         _task_log(
             progress,
             "检测到课堂录像：平台转写不作为主文本，本次优先使用本地 Whisper。",
             "info",
         )
         try:
-            def asr_progress(value: int, message: str) -> None:
-                _report(progress, 10 + int(value * 0.42), message)
+            class AsrProgress:
+                def __call__(self, value: int, message: str) -> None:
+                    _report(progress, max(0, min(100, int(value))), message)
+                    # Staged audio occupies progress 1–3 before model preparation.
+                    if value >= 4:
+                        signal_asr_ready()
+
+                def detail(self, value: int, message: str) -> None:
+                    fn = getattr(progress, "detail", None)
+                    if callable(fn):
+                        fn(value, message)
+
+                def clear_detail(self) -> None:
+                    fn = getattr(progress, "clear_detail", None)
+                    if callable(fn):
+                        fn()
+
+                def log(self, message: str, level: str = "info") -> None:
+                    _task_log(progress, message, level)
+
+                @property
+                def cancel_requested(self):
+                    return bool(getattr(progress, "cancel_requested", False))
+
+                def raise_if_cancelled(self):
+                    check = getattr(progress, "raise_if_cancelled", None)
+                    if check:
+                        check()
 
             transcript_path = self._transcribe_lesson(
                 detail,
                 lesson,
-                progress=asr_progress,
+                progress=AsrProgress(),
+                prepared_audio=prepared_audio,
                 course_id=course_id,
             )
             transcript_text = transcript_path.read_text(encoding="utf-8")
+            signal_asr_ready()
         except PluginServiceError as exc:
+            signal_asr_ready()
             if platform_transcript is None:
                 raise ExtractionError(f"本地语音转写失败：{exc}") from exc
             warning = f"本地语音转写失败，尝试平台转写兜底：{exc}"
@@ -195,15 +350,15 @@ class LessonExtractionService:
             need_platform_fallback = True
 
         if need_platform_fallback and platform_transcript is not None:
-            _report(progress, 12, "正在检查平台转写兜底")
+            _report(progress, 20, "正在检查平台转写兜底")
             try:
                 transcript_file, transcript_from_cache = self._download_export(
                     course_id, lesson_id, "transcript", work_dir
                 )
                 if transcript_from_cache:
-                    _report(progress, 16, "已复用本地平台转写")
+                    _report(progress, 50, "已复用本地平台转写")
                 else:
-                    _report(progress, 16, "平台转写已下载")
+                    _report(progress, 50, "平台转写已下载")
                 candidate = extract_docx_text(transcript_file)
                 usable, reason = _platform_transcript_is_usable(
                     candidate,
@@ -212,8 +367,9 @@ class LessonExtractionService:
                 )
                 if usable:
                     transcript_text = candidate
-                    transcript_path.write_text(
-                        _section("平台转写（兜底）", transcript_text), encoding="utf-8"
+                    atomic_write_text(
+                        transcript_path,
+                        _section("平台转写（兜底）", transcript_text),
                     )
                     _task_log(progress, f"平台转写兜底通过质量检查：{reason}", "warning")
                 else:
@@ -233,36 +389,93 @@ class LessonExtractionService:
         if not transcript_text.strip():
             raise ExtractionError(warnings[-1] if warnings else "未提取到转写内容")
 
+        _report(progress, 100, "语音转写完成")
+        return _TranscriptStageResult(
+            path=transcript_path,
+            text=transcript_text,
+            warnings=warnings,
+            reused=False,
+        )
+
+    def extract_ppt_stage(
+        self,
+        course_id: str,
+        lesson_id: str,
+        *,
+        run_ocr: bool = True,
+        progress: ProgressCallback | None = None,
+        validate_paths: bool = False,
+        shared_ocr_semaphore: threading.Semaphore | None = None,
+        reuse_existing: bool = True,
+        detail: CourseDetailLike | None = None,
+        lesson: LessonLike | None = None,
+    ) -> _PptStageResult:
+        if detail is None or lesson is None:
+            detail, lesson = self.get_lesson(course_id, lesson_id)
+        work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
+        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
+        if validate_paths:
+            self._validate_extraction_paths(work_dir, output_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
         ppt_text_path = output_dir / "ppt_ocr.md"
+        if reuse_existing and self.has_real_ppt_ocr(ppt_text_path, require_ocr=run_ocr):
+            existing_text = ppt_text_path.read_text(encoding="utf-8")
+            _task_log(progress, "检测到已有有效课件识别 ppt_ocr.md，直接复用。", "info")
+            _report(progress, 100, "已复用现有课件识别")
+            return _PptStageResult(
+                path=ppt_text_path,
+                text=existing_text,
+                warnings=[],
+                reused=True,
+            )
+
         ppt_text = ""
         ppt_warnings: list[str] = []
         ppt_resource = _find_resource(lesson, "ppt")
+        cancel_check = getattr(progress, "raise_if_cancelled", None)
+        effective_cancel = cancel_check if callable(cancel_check) else None
 
         if ppt_resource is not None:
-            _report(progress, 55, "正在检查课件")
+            _check_cancel(effective_cancel)
+            _report(progress, 5, "正在检查课件")
             try:
                 ppt_file, ppt_from_cache = self._download_export(
                     course_id, lesson_id, "ppt", work_dir
                 )
                 if ppt_from_cache:
-                    _report(progress, 58, "已复用本地课件")
+                    _report(progress, 15, "已复用本地课件")
                 else:
-                    _report(progress, 58, "课件已下载")
+                    _report(progress, 15, "课件已下载")
 
                 ocr_stats = {"cache_hits": 0, "inferences": 0}
                 ocr_stats_lock = threading.Lock()
-
                 ocr_image, can_ocr_check = self._ocr_handlers()
 
                 def ocr_callback(image_bytes: bytes, image_name: str) -> str:
                     if ocr_image is None:
                         return ""
-                    return ocr_image(
-                        image_bytes,
-                        image_name,
-                        stats=ocr_stats,
-                        stats_lock=ocr_stats_lock,
-                    )
+                    _check_cancel(effective_cancel)
+                    if shared_ocr_semaphore is None:
+                        return ocr_image(
+                            image_bytes,
+                            image_name,
+                            stats=ocr_stats,
+                            stats_lock=ocr_stats_lock,
+                        )
+                    while not shared_ocr_semaphore.acquire(timeout=0.1):
+                        _check_cancel(effective_cancel)
+                    try:
+                        _check_cancel(effective_cancel)
+                        return ocr_image(
+                            image_bytes,
+                            image_name,
+                            stats=ocr_stats,
+                            stats_lock=ocr_stats_lock,
+                        )
+                    finally:
+                        shared_ocr_semaphore.release()
 
                 can_ocr = _resolve_ocr_availability(
                     run_ocr,
@@ -274,34 +487,34 @@ class LessonExtractionService:
 
                 def ppt_progress(done: int, total: int, image_name: str) -> None:
                     if total <= 0:
-                        _report(progress, 64, "正在读取课件文本")
+                        _report(progress, 50, "正在读取课件文本")
                         return
-                    percent = 60 + int((done / total) * 25)
+                    percent = 20 + int((done / total) * 75)
                     _report(progress, percent, f"正在 OCR 课件图片 {done}/{total}：{image_name}")
 
                 _report(
                     progress,
-                    60,
+                    20,
                     f"正在分析课件图片并准备 OCR（Worker {self.config.ocr_workers}）",
                 )
                 _task_log(
                     progress,
                     "PPT OCR 配置："
                     f"engine={self.config.ocr_engine}, workers={self.config.ocr_workers}, "
+                    f"lesson_concurrency={self.config.ocr_max_concurrent_tasks}, "
                     f"onnx_threads={self.config.ocr_onnx_threads}, max_side={self.config.ocr_max_side}, "
                     f"angle_cls={str(self.config.ocr_use_angle_cls).lower()}, "
                     f"cache={str(self.config.ocr_cache_enabled).lower()}, "
                     f"max_images={self.config.ocr_max_images}, dedup=true",
-                    "debug",
+                    "info",
                 )
-                cancel_check = getattr(progress, "raise_if_cancelled", None)
                 ppt_text, ocr_warnings = extract_pptx_text(
                     ppt_file,
                     selected_ocr_callback,
                     self.config.ocr_max_images,
                     progress=ppt_progress,
                     ocr_workers=self.config.ocr_workers,
-                    cancel_check=cancel_check if callable(cancel_check) else None,
+                    cancel_check=effective_cancel,
                     event_log=lambda message, level="info": _task_log(progress, message, level),
                 )
                 if can_ocr:
@@ -310,7 +523,7 @@ class LessonExtractionService:
                         inferences = ocr_stats["inferences"]
                     _task_log(
                         progress,
-                        f"OCR 运行统计：缓存命中 {cache_hits} 张，实际推理 {inferences} 张",
+                        f"OCR 运行统计（{self.config.ocr_workers} Worker）：缓存命中 {cache_hits} 张，实际推理 {inferences} 张",
                         "info",
                     )
                 ppt_warnings.extend(ocr_warnings)
@@ -330,21 +543,51 @@ class LessonExtractionService:
             ppt_warnings.append(warning)
             _task_log(progress, warning, "warning")
 
-        warnings.extend(ppt_warnings)
         warning_text = "\n".join(f"- {item}" for item in ppt_warnings)
         ppt_body = ppt_text
         if warning_text:
             ppt_body = f"{ppt_body}\n\n## 提醒\n{warning_text}".strip()
-        ppt_text_path.write_text(_section("课件 OCR", ppt_body), encoding="utf-8")
+        atomic_write_text(ppt_text_path, _section("课件 OCR", ppt_body))
+        _report(progress, 100, "课件文字提取完成")
+        return _PptStageResult(
+            path=ppt_text_path,
+            text=ppt_text,
+            warnings=ppt_warnings,
+            reused=False,
+        )
+
+    def finalize_lesson_outputs(
+        self,
+        course_id: str,
+        lesson_id: str,
+        *,
+        detail: CourseDetailLike | None = None,
+        lesson: LessonLike | None = None,
+        transcript_result: _TranscriptStageResult | None = None,
+        ppt_result: _PptStageResult | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> ExtractionResult:
+        if detail is None or lesson is None:
+            detail, lesson = self.get_lesson(course_id, lesson_id)
+        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        transcript_path = transcript_result.path if transcript_result else output_dir / "transcript.md"
+        ppt_text_path = ppt_result.path if ppt_result else output_dir / "ppt_ocr.md"
+        warnings: list[str] = []
+        if transcript_result is not None:
+            warnings.extend(transcript_result.warnings)
+        if ppt_result is not None:
+            warnings.extend(ppt_result.warnings)
 
         _report(progress, 88, "正在合并视频转写与 PPT 文本")
-        combined_text = "\n\n".join(
-            [
-                f"# {detail.course.title} - {lesson.title}",
-                transcript_path.read_text(encoding="utf-8"),
-                ppt_text_path.read_text(encoding="utf-8"),
-            ]
-        )
+        sections = [f"# {detail.course.title} - {lesson.title}"]
+        transcript_body = transcript_path.read_text(encoding="utf-8") if transcript_path.is_file() else ""
+        ppt_body = ppt_text_path.read_text(encoding="utf-8") if ppt_text_path.is_file() else ""
+        if transcript_body:
+            sections.append(transcript_body)
+        if ppt_body:
+            sections.append(ppt_body)
+        combined_text = "\n\n".join(sections)
         if warnings:
             combined_text += "\n\n## 提取提醒\n" + "\n".join(
                 f"- {item}" for item in warnings
@@ -355,6 +598,9 @@ class LessonExtractionService:
             summary_path.unlink(missing_ok=True)
             atomic_write_text(combined_path, combined_text)
             _, source_version = _read_summary_source(combined_path)
+
+        transcript_text = transcript_result.text if transcript_result is not None else transcript_body
+        ppt_text = ppt_result.text if ppt_result is not None else ppt_body
         has_source_text = bool(transcript_text.strip() or ppt_text.strip())
         ai_summary = self._ai_summary_service()
         if self.config.auto_summarize_after_extract and ai_summary is not None:
@@ -403,6 +649,128 @@ class LessonExtractionService:
             warnings=warnings,
         )
 
+    def extract_lesson(
+        self,
+        course_id: str,
+        lesson_id: str,
+        run_ocr: bool = True,
+        progress: ProgressCallback | None = None,
+        *,
+        validate_paths: bool = False,
+        prepared_audio: Path | None = None,
+        on_asr_ready=None,
+        reuse_existing: bool = False,
+    ) -> ExtractionResult:
+        _report(progress, 5, "正在读取课次信息")
+        detail, lesson = self.get_lesson(course_id, lesson_id)
+        require_recording(lesson)
+        work_dir = self._lesson_dir(self.config.downloads_dir, detail, lesson)
+        output_dir = self._lesson_dir(self.config.outputs_dir, detail, lesson)
+        if validate_paths:
+            self._validate_extraction_paths(work_dir, output_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        progress_lock = threading.Lock()
+        stage_pct = {"asr": 0, "ppt": 0}
+
+        def make_stage_progress(stage: str):
+            class _StageProgress:
+                def __call__(self, value: int, message: str) -> None:
+                    clamped = max(0, min(100, int(value)))
+                    with progress_lock:
+                        stage_pct[stage] = clamped
+                        combined_pct = 10 + int(stage_pct["asr"] * 0.45 + stage_pct["ppt"] * 0.30)
+                        _report(progress, min(85, combined_pct), message)
+
+                def detail(self, value: int, message: str) -> None:
+                    fn = getattr(progress, "detail", None)
+                    if callable(fn):
+                        with progress_lock:
+                            fn(value, message)
+
+                def clear_detail(self) -> None:
+                    fn = getattr(progress, "clear_detail", None)
+                    if callable(fn):
+                        with progress_lock:
+                            fn()
+
+                def log(self, message: str, level: str = "info") -> None:
+                    with progress_lock:
+                        _task_log(progress, message, level)
+
+                @property
+                def cancel_requested(self):
+                    return bool(getattr(progress, "cancel_requested", False))
+
+                def raise_if_cancelled(self):
+                    check = getattr(progress, "raise_if_cancelled", None)
+                    if check:
+                        check()
+
+            return _StageProgress()
+
+        ppt_resource = _find_resource(lesson, "ppt")
+        if ppt_resource is not None:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="lesson-stage") as pool:
+                asr_future = pool.submit(
+                    self.extract_transcript_stage,
+                    course_id,
+                    lesson_id,
+                    progress=make_stage_progress("asr"),
+                    prepared_audio=prepared_audio,
+                    validate_paths=False,
+                    on_asr_ready=on_asr_ready,
+                    reuse_existing=reuse_existing,
+                    detail=detail,
+                    lesson=lesson,
+                )
+                ppt_future = pool.submit(
+                    self.extract_ppt_stage,
+                    course_id,
+                    lesson_id,
+                    run_ocr=run_ocr,
+                    progress=make_stage_progress("ppt"),
+                    validate_paths=False,
+                    reuse_existing=reuse_existing,
+                    detail=detail,
+                    lesson=lesson,
+                )
+                transcript_result = asr_future.result()
+                ppt_result = ppt_future.result()
+        else:
+            transcript_result = self.extract_transcript_stage(
+                course_id,
+                lesson_id,
+                progress=make_stage_progress("asr"),
+                prepared_audio=prepared_audio,
+                validate_paths=False,
+                on_asr_ready=on_asr_ready,
+                reuse_existing=reuse_existing,
+                detail=detail,
+                lesson=lesson,
+            )
+            ppt_result = self.extract_ppt_stage(
+                course_id,
+                lesson_id,
+                run_ocr=run_ocr,
+                progress=make_stage_progress("ppt"),
+                validate_paths=False,
+                reuse_existing=reuse_existing,
+                detail=detail,
+                lesson=lesson,
+            )
+
+        return self.finalize_lesson_outputs(
+            course_id,
+            lesson_id,
+            detail=detail,
+            lesson=lesson,
+            transcript_result=transcript_result,
+            ppt_result=ppt_result,
+            progress=progress,
+        )
+
     def transcribe_lesson(
         self,
         course_id: str,
@@ -423,6 +791,7 @@ class LessonExtractionService:
         *,
         force: bool = False,
         course_id: str | None = None,
+        prepared_audio: Path | None = None,
     ) -> Path:
         video_resource = _find_resource(lesson, "video")
         if video_resource is None or not video_resource.url:
@@ -436,7 +805,7 @@ class LessonExtractionService:
             raise PluginServiceError("本地语音转写插件未启用")
         try:
             result = transcription.transcribe_url(
-                video_resource.url,
+                str(prepared_audio) if prepared_audio else video_resource.url,
                 cache_path,
                 progress=progress,
                 force=force,
@@ -463,8 +832,9 @@ class LessonExtractionService:
         if not result.text.strip():
             raise PluginServiceError("录像中未识别到语音")
         transcript_path = output_dir / "transcript.md"
-        transcript_path.write_text(
-            _section("本地语音转写", result.text), encoding="utf-8"
+        atomic_write_text(
+            transcript_path,
+            _section("本地语音转写", result.text),
         )
         return transcript_path
 
@@ -956,13 +1326,18 @@ def _run_ocr_jobs(
     iterator = iter(jobs)
     aborted = False
 
+    def _run_one(image_bytes: bytes, display_name: str) -> str:
+        _check_cancel(cancel_check)
+        return ocr_image(image_bytes, display_name)
+
     def submit_next() -> bool:
+        _check_cancel(cancel_check)
         try:
             item = next(iterator)
         except StopIteration:
             return False
         index, name, image_bytes = item
-        future = executor.submit(ocr_image, image_bytes, Path(name).name)
+        future = executor.submit(_run_one, image_bytes, Path(name).name)
         pending[future] = (index, name, image_bytes)
         return True
 

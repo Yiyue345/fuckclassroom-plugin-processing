@@ -4,7 +4,7 @@ FuckClassroom 的独立课次处理插件，插件 ID 为 `processing`。
 
 ## 功能
 
-- 课程课次文字处理编排
+- 批量提取支持暂停排队、暂停和继续。语音转写与课件识别并行运行，已有结果可复用。默认预下载 2 节音频，设为 0 可关闭。
 - 平台转写兜底与 PPT 文本提取
 - 组合转写、OCR 和 AI 总结插件提供的服务
 - 课次输出页、处理进度与结果展示
@@ -19,7 +19,7 @@ FuckClassroom 的独立课次处理插件，插件 ID 为 `processing`。
 
 ## 依赖
 
-- FuckClassroom: `>=0.1,<0.3`
+- FuckClassroom: `>=0.3.0.dev0`
 - Plugin API: `1`
 - Required plugin: `classroom`
 - Python dependency: `Pillow>=10.0`

@@ -86,6 +86,7 @@ class _ListLessonsParams(BaseModel):
 class _BatchExtractOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     items: list[LessonParams] = Field(min_length=1, max_length=200)
+    start_paused: bool = False
     run_ocr: bool | None = None
 
 
@@ -186,6 +187,7 @@ def list_lessons(context, course_id, refresh=False):
         has_video = has_recording(lesson)
         has_ppt = any(r.kind == "ppt" for r in lesson.resources)
         has_transcript = extraction.has_real_transcript(output_dir / "transcript.md")
+        has_ppt_ocr = extraction.has_real_ppt_ocr(output_dir / "ppt_ocr.md", require_ocr=False)
         lessons.append({
             "id": lesson.id,
             "title": lesson.title,
@@ -199,6 +201,7 @@ def list_lessons(context, course_id, refresh=False):
             "has_ppt": has_ppt,
             "has_outputs": bool(output_files),
             "has_transcript": has_transcript,
+            "has_ppt_ocr": has_ppt_ocr,
             "has_summary": "summary.md" in output_files,
             "output_files": output_files,
         })
@@ -223,7 +226,7 @@ def extract(context, course_id, lesson_id, run_ocr=None):
     return task_payload(context, task)
 
 
-def batch_extract(context, items, run_ocr=None):
+def batch_extract(context, items, run_ocr=None, start_paused=False):
     ocr_enabled = context.registry.is_enabled("ocr")
     if run_ocr and not ocr_enabled:
         raise PipelineConflict("OCR 插件未启用")
@@ -260,6 +263,7 @@ def batch_extract(context, items, run_ocr=None):
     task = start_batch_extraction(
         context,
         validated,
+        start_paused=start_paused,
         run_ocr=ocr_enabled if run_ocr is None else run_ocr,
         validate_paths=True,
     )
@@ -281,6 +285,10 @@ def get_task(context, task_id):
     snapshot = context.services.get("task_manager").as_dict(task_id)
     if snapshot is None:
         raise LessonNotFound("未找到指定任务")
+    tracker = context.services.get("processing_task_tracker")
+    control = tracker.controls.get(task_id)
+    if control is not None:
+        snapshot = {**snapshot, "paused": control.is_set()}
     payload = {"ok": True, "task": snapshot}
     batch = get_batch_snapshot(context, task_id)
     if batch is not None:
@@ -296,11 +304,23 @@ def get_active_batch(context):
     batch = get_batch_snapshot(context, task_id)
     if snapshot is None or batch is None:
         return {"ok": True, "task": None, "batch": None}
-    return {"ok": True, "task": snapshot, "batch": batch}
+    return get_task(context, task_id)
 
 
 def build_desktop_router(context):
     router = APIRouter(prefix="/api/v1/plugins/processing", route_class=PipelineRoute)
+
+    @router.post("/tasks/{task_id}/pause")
+    def pause_task(task_id: LessonIdentifier, paused: bool):
+        state = get_task(context, task_id)
+        control = context.services.get("processing_task_tracker").controls.get(task_id)
+        if control is None or state["task"]["status"] not in ("queued", "running"):
+            raise PipelineConflict("任务已结束或不支持暂停")
+        if paused:
+            control.set()
+        else:
+            control.clear()
+        return get_task(context, task_id)
 
     @router.get("/courses")
     def get_courses(term_id: TermIdentifier = None, refresh: bool = False):
@@ -312,7 +332,7 @@ def build_desktop_router(context):
 
     @router.post("/batch/extract")
     def extract_lessons_batch(options: _BatchExtractOptions):
-        return batch_extract(context, options.items, options.run_ocr)
+        return batch_extract(context, options.items, options.run_ocr, options.start_paused)
 
     @router.get("/batch/active")
     def active_batch():
