@@ -110,6 +110,8 @@ class ProcessingTaskTracker:
             if not isinstance(items, list) or not (0 <= index < len(items)):
                 return
             item = items[index]
+            if item["status"] in {"succeeded", "failed", "cancelled"}:
+                return
             if status is not None:
                 item["status"] = status
             if progress is not None:
@@ -500,7 +502,7 @@ def start_batch_extraction(
     def worker(progress):
         stopped = threading.Event()
         controlled = _ControlledProgress(progress, paused, stopped)
-        with TemporaryDirectory(prefix="fc-next-") as folder:
+        with TemporaryDirectory(prefix="fc-next-", ignore_cleanup_errors=True) as folder:
             try:
                 if _can_use_parallel_stages(extraction):
                     return run_parallel_batch(controlled, Path(folder), stopped)
@@ -667,13 +669,16 @@ def start_batch_extraction(
                 parts.append(f"OCR 中 {ocr_active}")
             parts.append(f"已完成 {done_count}/{total}")
             text = " · ".join(parts)
-            with parent_lock:
-                if not stopped.is_set():
-                    try:
-                        progress(overall, text)
-                    except TaskCancelledError as exc:
-                        cancel_error.append(exc)
-                        stopped.set()
+            if stopped.is_set():
+                return
+            try:
+                progress.raise_if_cancelled()
+                with parent_lock:
+                    if not stopped.is_set():
+                        progress.parent(overall, text)
+            except TaskCancelledError as exc:
+                cancel_error.append(exc)
+                stopped.set()
 
         def sync_state_to_tracker(state: _ParallelLessonState, *, status_override: str | None = None, error: str | None = None) -> None:
             with state.lock:
@@ -689,19 +694,19 @@ def start_batch_extraction(
                     lesson_msg = _format_parallel_lesson_message(state, run_ocr)
                 asr_s, asr_p, asr_m = state.asr_status, state.asr_progress, state.asr_message
                 ocr_s, ocr_p, ocr_m = state.ocr_status, state.ocr_progress, state.ocr_message
-            _update_item(
-                state.index,
-                status=overall_status,
-                progress=100 if status_override == "succeeded" else lesson_pct,
-                message=lesson_msg,
-                error=error,
-                asr_status=asr_s,
-                asr_progress=asr_p,
-                asr_message=asr_m,
-                ocr_status=ocr_s,
-                ocr_progress=ocr_p,
-                ocr_message=ocr_m,
-            )
+                _update_item(
+                    state.index,
+                    status=overall_status,
+                    progress=100 if status_override == "succeeded" else lesson_pct,
+                    message=lesson_msg,
+                    error=error,
+                    asr_status=asr_s,
+                    asr_progress=asr_p,
+                    asr_message=asr_m,
+                    ocr_status=ocr_s,
+                    ocr_progress=ocr_p,
+                    ocr_message=ocr_m,
+                )
             publish_overall_progress()
 
         class _StageProgressAdapter:
@@ -1008,11 +1013,11 @@ def start_batch_extraction(
 
         asr_pool = ThreadPoolExecutor(max_workers=asr_workers, thread_name_prefix="batch-asr")
         ocr_pool = ThreadPoolExecutor(max_workers=ocr_lesson_workers, thread_name_prefix="batch-ocr")
-        futures: list[Future[None]] = []
+        futures: dict[Future[None], int] = {}
         try:
             for idx in range(total):
-                futures.append(ocr_pool.submit(run_ocr_stage, idx))
-                futures.append(asr_pool.submit(run_asr_stage, idx))
+                futures[ocr_pool.submit(run_ocr_stage, idx)] = idx
+                futures[asr_pool.submit(run_asr_stage, idx)] = idx
 
             pending_set = set(futures)
             while pending_set:
@@ -1023,12 +1028,17 @@ def start_batch_extraction(
                     except TaskCancelledError as exc:
                         cancel_error.append(exc)
                         stopped.set()
+                    except Exception as exc:
+                        # Unexpected errors abort the batch, including paused peers.
+                        stopped.set()
+                        _update_item(futures[fut], status="failed", message="提取失败", error=str(exc))
+                        raise
                 if stopped.is_set() or getattr(progress.parent, "cancel_requested", False) is True:
                     stopped.set()
-                    for fut in pending_set:
-                        fut.cancel()
                     break
         finally:
+            # Wake paused workers before shutdown waits for their futures.
+            stopped.set()
             prefetch_shutdown.set()
             first_asr_ready.set()
             for ev in audio_ready_events:
@@ -1037,6 +1047,10 @@ def start_batch_extraction(
             ocr_pool.shutdown(wait=True, cancel_futures=True)
             if prefetch_thread is not None:
                 prefetch_thread.join(timeout=5.0)
+            if tracker is not None and task_id_holder and any(
+                not fut.cancelled() and fut.exception() is not None for fut in futures
+            ):
+                tracker.mark_batch_cancelled(task_id_holder[0])
             # Release any prefetched .wav files that were never consumed (e.g. on cancellation)
             for leftover in list(prefetched_paths.values()):
                 if leftover is not None:

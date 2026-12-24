@@ -20,6 +20,7 @@ from fuckclassroom.auth.webvpn_storage import _locked_storage_file
 from fuckclassroom.core.atomic import atomic_write_text
 from fuckclassroom.core.config import AppConfig
 from fuckclassroom.core.plugins import PluginServiceError
+from fuckclassroom.core.tasks import TaskCancelledError
 from fuckclassroom.plugins.pipeline_errors import ExtractionError, LessonNotFound, PipelineConflict, SummarySourceChanged, SummarySourceMissing
 
 OUTPUT_NAMES = ("transcript.md", "ppt_ocr.md", "combined.md", "summary.md")
@@ -595,15 +596,22 @@ class LessonExtractionService:
         combined_path = output_dir / "combined.md"
         summary_path = output_dir / "summary.md"
         with _locked_storage_file(combined_path):
-            summary_path.unlink(missing_ok=True)
-            atomic_write_text(combined_path, combined_text)
-            _, source_version = _read_summary_source(combined_path)
+            try:
+                previous, source_version = _read_summary_source(combined_path)
+            except FileNotFoundError:
+                previous = None
+            unchanged = previous == combined_text.encode("utf-8")
+            if not unchanged:
+                atomic_write_text(combined_path, combined_text)
+                summary_path.unlink(missing_ok=True)
+                _, source_version = _read_summary_source(combined_path)
+            reuse_summary = unchanged and summary_path.is_file()
 
         transcript_text = transcript_result.text if transcript_result is not None else transcript_body
         ppt_text = ppt_result.text if ppt_result is not None else ppt_body
         has_source_text = bool(transcript_text.strip() or ppt_text.strip())
         ai_summary = self._ai_summary_service()
-        if self.config.auto_summarize_after_extract and ai_summary is not None:
+        if not reuse_summary and self.config.auto_summarize_after_extract and ai_summary is not None:
             if not has_source_text:
                 _task_log(
                     progress,
@@ -1356,6 +1364,8 @@ def _run_ocr_jobs(
                 display_name = Path(name).name
                 try:
                     text = future.result().strip()
+                except TaskCancelledError:
+                    raise
                 except Exception as exc:
                     text = ""
                     warning = f"{display_name} OCR 失败：{exc}"
