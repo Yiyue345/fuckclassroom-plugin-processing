@@ -7,7 +7,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from fuckclassroom.classroom.cache_reader import load_cached_course_detail, load_cached_courses
-from fuckclassroom.classroom.client import format_term_name
+from fuckclassroom.classroom.client import ClassroomClientError, format_term_name
 from fuckclassroom.core.plugins import PluginServiceError
 from fuckclassroom.plugins.pipeline_errors import PipelineConflict
 from fuckclassroom.plugins.rpc import PluginRpcError, PluginRpcInvalidParams
@@ -110,6 +110,39 @@ def register_pipeline_rpc(context, method, model, operation):
     registry.register(method, invoke)
 
 
+_AUTH_TASK_TITLES = frozenset({
+    "课程录播登录",
+    "验证课程录播会话",
+    "恢复课程录播登录",
+})
+
+
+def _is_lock_held(lock) -> bool:
+    if lock is None:
+        return False
+    if hasattr(lock, "locked"):
+        return bool(lock.locked())
+    # Before Python 3.14, an RLock has no locked() and its owner can reacquire it.
+    if hasattr(lock, "_is_owned") and lock._is_owned():
+        return True
+    if not lock.acquire(blocking=False):
+        return True
+    lock.release()
+    return False
+
+
+def _is_auth_busy(context) -> bool:
+    if _is_lock_held(context.services.maybe("login_lock")):
+        return True
+    tasks = context.services.maybe("task_manager")
+    if tasks is None:
+        return False
+    return any(
+        task.status in {"queued", "running"} and task.title in _AUTH_TASK_TITLES
+        for task in tasks.list_for_overview()
+    )
+
+
 def _is_logged_in(context) -> bool:
     auth = context.services.maybe("auth_service")
     if auth is None:
@@ -117,62 +150,13 @@ def _is_logged_in(context) -> bool:
     return bool(auth.get_session_status().is_logged_in)
 
 
-def list_courses(context, term_id=None, refresh=False):
+def _cached_courses_response(context, *, logged_in: bool, term_id=None):
     semester_sync = context.services.maybe("semester_sync")
-    if not _is_logged_in(context):
-        if refresh:
-            raise PipelineConflict("请先登录课程录播")
-        snapshot = semester_sync.load_cached() if semester_sync is not None else None
-        terms_payload = []
-        selected_term = None
-        default_term_id = context.config.default_term_id or None
-        if snapshot is not None:
-            default_term_id = context.config.default_term_id or snapshot.current_term_id or None
-            terms_payload = [
-                {
-                    "id": term.id,
-                    "name": format_term_name(term.name, term.year, term.season),
-                    "current": bool(term.current),
-                }
-                for term in snapshot.terms
-            ]
-            if term_id != "__all__":
-                target_id = term_id or default_term_id
-                selected_term = next((item for item in snapshot.terms if item.id == target_id), None)
-                if selected_term is None and term_id:
-                    raise LessonNotFound("未找到指定学期")
-        elif term_id and term_id != "__all__":
-            raise LessonNotFound("未找到指定学期")
-
-        courses, has_cache, _ = load_cached_courses(
-            context.config,
-            page=1,
-            page_size=100,
-            term=selected_term,
-        )
-        return {
-            "logged_in": False,
-            "from_cache": bool(has_cache or snapshot is not None),
-            "terms": terms_payload,
-            "selected_term_id": "__all__" if term_id == "__all__" else (selected_term.id if selected_term else None),
-            "default_term_id": default_term_id,
-            "courses": [
-                {
-                    "id": course.id,
-                    "title": course.title,
-                    "teacher": course.teacher,
-                    "lesson_count": course.lesson_count,
-                }
-                for course in courses
-            ],
-        }
-
-    client = context.services.get("classroom_client")
+    snapshot = semester_sync.load_cached() if semester_sync is not None else None
     terms_payload = []
     selected_term = None
     default_term_id = context.config.default_term_id or None
-    if semester_sync is not None:
-        snapshot = semester_sync.sync(force=bool(refresh))
+    if snapshot is not None:
         default_term_id = context.config.default_term_id or snapshot.current_term_id or None
         terms_payload = [
             {
@@ -187,13 +171,78 @@ def list_courses(context, term_id=None, refresh=False):
             selected_term = next((item for item in snapshot.terms if item.id == target_id), None)
             if selected_term is None and term_id:
                 raise LessonNotFound("未找到指定学期")
+    elif term_id and term_id != "__all__":
+        raise LessonNotFound("未找到指定学期")
 
-    courses = client.list_courses(
+    courses, has_cache, _ = load_cached_courses(
+        context.config,
         page=1,
         page_size=100,
         term=selected_term,
-        force_refresh=bool(refresh),
     )
+    return {
+        "logged_in": logged_in,
+        "from_cache": bool(has_cache or snapshot is not None),
+        "terms": terms_payload,
+        "selected_term_id": "__all__" if term_id == "__all__" else (selected_term.id if selected_term else None),
+        "default_term_id": default_term_id,
+        "courses": [
+            {
+                "id": course.id,
+                "title": course.title,
+                "teacher": course.teacher,
+                "lesson_count": course.lesson_count,
+            }
+            for course in courses
+        ],
+    }
+
+
+def list_courses(context, term_id=None, refresh=False):
+    logged_in = _is_logged_in(context)
+    if not refresh and (not logged_in or _is_auth_busy(context)):
+        return _cached_courses_response(context, logged_in=logged_in, term_id=term_id)
+    if not logged_in:
+        raise PipelineConflict("请先登录课程录播")
+
+    semester_sync = context.services.maybe("semester_sync")
+    client = context.services.get("classroom_client")
+    terms_payload = []
+    selected_term = None
+    default_term_id = context.config.default_term_id or None
+    try:
+        if semester_sync is not None:
+            snapshot = semester_sync.sync(force=bool(refresh))
+            default_term_id = context.config.default_term_id or snapshot.current_term_id or None
+            terms_payload = [
+                {
+                    "id": term.id,
+                    "name": format_term_name(term.name, term.year, term.season),
+                    "current": bool(term.current),
+                }
+                for term in snapshot.terms
+            ]
+            if term_id != "__all__":
+                target_id = term_id or default_term_id
+                selected_term = next((item for item in snapshot.terms if item.id == target_id), None)
+                if selected_term is None and term_id:
+                    raise LessonNotFound("未找到指定学期")
+
+        courses = client.list_courses(
+            page=1,
+            page_size=100,
+            term=selected_term,
+            force_refresh=bool(refresh),
+        )
+    except ClassroomClientError:
+        if not refresh:
+            try:
+                cached = _cached_courses_response(context, logged_in=logged_in, term_id=term_id)
+            except LessonNotFound:
+                cached = None
+            if cached is not None and cached["from_cache"]:
+                return cached
+        raise
     return {
         "logged_in": True,
         "from_cache": False,
@@ -215,18 +264,29 @@ def list_courses(context, term_id=None, refresh=False):
 def list_lessons(context, course_id, refresh=False):
     logged_in = _is_logged_in(context)
     from_cache = False
-    if not logged_in:
-        if refresh:
-            raise PipelineConflict("请先登录课程录播")
+    detail = None
+    if not refresh and (not logged_in or _is_auth_busy(context)):
         detail, _ = load_cached_course_detail(context.config, course_id)
-        if detail is None:
+        if detail is not None:
+            from_cache = True
+        elif not logged_in:
             raise PipelineConflict("请先登录课程录播")
-        from_cache = True
-    else:
+    elif not logged_in:
+        raise PipelineConflict("请先登录课程录播")
+
+    if detail is None:
         client = context.services.get("classroom_client")
         fetch = client.refresh_course_detail if refresh else client.get_course_detail
-        detail = fetch(course_id)
-        if detail.course.id != course_id:
+        try:
+            detail = fetch(course_id)
+        except ClassroomClientError:
+            if not refresh:
+                detail, _ = load_cached_course_detail(context.config, course_id)
+                if detail is not None:
+                    from_cache = True
+            if detail is None:
+                raise
+        if not from_cache and detail.course.id != course_id:
             raise LessonNotFound("未找到指定课程")
 
     extraction = context.services.get("extraction_service")
