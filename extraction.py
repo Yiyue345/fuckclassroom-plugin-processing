@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from fuckclassroom.auth.webvpn_storage import _locked_storage_file
+from fuckclassroom.classroom.cache_reader import load_cached_course_detail
 from fuckclassroom.core.atomic import atomic_write_text
 from fuckclassroom.core.config import AppConfig
 from fuckclassroom.core.plugins import PluginServiceError
@@ -878,7 +879,17 @@ class LessonExtractionService:
             for path, content, _ in self._read_output_files(output_dir, OUTPUT_NAMES)
         }
 
+    def _is_signed_out(self) -> bool:
+        auth = self._optional_service("auth_service")
+        if auth is None:
+            return False
+        return not bool(auth.get_session_status().is_logged_in)
+
     def get_lesson(self, course_id: str, lesson_id: str):
+        if self._is_signed_out():
+            cached_detail, _ = load_cached_course_detail(self.config, course_id)
+            if cached_detail is not None:
+                return cached_detail, _find_lesson(cached_detail, lesson_id)
         detail = self._classroom_service().get_course_detail(course_id)
         return detail, _find_lesson(detail, lesson_id)
 

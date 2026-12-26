@@ -6,6 +6,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from fuckclassroom.classroom.cache_reader import load_cached_course_detail, load_cached_courses
+from fuckclassroom.classroom.client import format_term_name
 from fuckclassroom.core.plugins import PluginServiceError
 from fuckclassroom.plugins.pipeline_errors import PipelineConflict
 from fuckclassroom.plugins.rpc import PluginRpcError, PluginRpcInvalidParams
@@ -116,17 +118,56 @@ def _is_logged_in(context) -> bool:
 
 
 def list_courses(context, term_id=None, refresh=False):
+    semester_sync = context.services.maybe("semester_sync")
     if not _is_logged_in(context):
+        if refresh:
+            raise PipelineConflict("请先登录课程录播")
+        snapshot = semester_sync.load_cached() if semester_sync is not None else None
+        terms_payload = []
+        selected_term = None
+        default_term_id = context.config.default_term_id or None
+        if snapshot is not None:
+            default_term_id = context.config.default_term_id or snapshot.current_term_id or None
+            terms_payload = [
+                {
+                    "id": term.id,
+                    "name": format_term_name(term.name, term.year, term.season),
+                    "current": bool(term.current),
+                }
+                for term in snapshot.terms
+            ]
+            if term_id != "__all__":
+                target_id = term_id or default_term_id
+                selected_term = next((item for item in snapshot.terms if item.id == target_id), None)
+                if selected_term is None and term_id:
+                    raise LessonNotFound("未找到指定学期")
+        elif term_id and term_id != "__all__":
+            raise LessonNotFound("未找到指定学期")
+
+        courses, has_cache, _ = load_cached_courses(
+            context.config,
+            page=1,
+            page_size=100,
+            term=selected_term,
+        )
         return {
             "logged_in": False,
-            "terms": [],
-            "selected_term_id": None,
-            "default_term_id": context.config.default_term_id or None,
-            "courses": [],
+            "from_cache": bool(has_cache or snapshot is not None),
+            "terms": terms_payload,
+            "selected_term_id": "__all__" if term_id == "__all__" else (selected_term.id if selected_term else None),
+            "default_term_id": default_term_id,
+            "courses": [
+                {
+                    "id": course.id,
+                    "title": course.title,
+                    "teacher": course.teacher,
+                    "lesson_count": course.lesson_count,
+                }
+                for course in courses
+            ],
         }
 
     client = context.services.get("classroom_client")
-    semester_sync = context.services.maybe("semester_sync")
     terms_payload = []
     selected_term = None
     default_term_id = context.config.default_term_id or None
@@ -136,7 +177,7 @@ def list_courses(context, term_id=None, refresh=False):
         terms_payload = [
             {
                 "id": term.id,
-                "name": term.name,
+                "name": format_term_name(term.name, term.year, term.season),
                 "current": bool(term.current),
             }
             for term in snapshot.terms
@@ -155,6 +196,7 @@ def list_courses(context, term_id=None, refresh=False):
     )
     return {
         "logged_in": True,
+        "from_cache": False,
         "terms": terms_payload,
         "selected_term_id": "__all__" if term_id == "__all__" else (selected_term.id if selected_term else None),
         "default_term_id": default_term_id,
@@ -171,13 +213,21 @@ def list_courses(context, term_id=None, refresh=False):
 
 
 def list_lessons(context, course_id, refresh=False):
-    if not _is_logged_in(context):
-        raise PipelineConflict("请先登录课程录播")
-    client = context.services.get("classroom_client")
-    fetch = client.refresh_course_detail if refresh else client.get_course_detail
-    detail = fetch(course_id)
-    if detail.course.id != course_id:
-        raise LessonNotFound("未找到指定课程")
+    logged_in = _is_logged_in(context)
+    from_cache = False
+    if not logged_in:
+        if refresh:
+            raise PipelineConflict("请先登录课程录播")
+        detail, _ = load_cached_course_detail(context.config, course_id)
+        if detail is None:
+            raise PipelineConflict("请先登录课程录播")
+        from_cache = True
+    else:
+        client = context.services.get("classroom_client")
+        fetch = client.refresh_course_detail if refresh else client.get_course_detail
+        detail = fetch(course_id)
+        if detail.course.id != course_id:
+            raise LessonNotFound("未找到指定课程")
 
     extraction = context.services.get("extraction_service")
     lessons = []
@@ -206,6 +256,8 @@ def list_lessons(context, course_id, refresh=False):
             "output_files": output_files,
         })
     return {
+        "logged_in": logged_in,
+        "from_cache": from_cache,
         "course_id": detail.course.id,
         "course_title": detail.course.title,
         "teacher": detail.course.teacher,
@@ -214,6 +266,8 @@ def list_lessons(context, course_id, refresh=False):
 
 
 def extract(context, course_id, lesson_id, run_ocr=None):
+    if not _is_logged_in(context):
+        raise PipelineConflict("请先登录课程录播")
     ocr_enabled = context.registry.is_enabled("ocr")
     if run_ocr and not ocr_enabled:
         raise PipelineConflict("OCR 插件未启用")
@@ -227,6 +281,8 @@ def extract(context, course_id, lesson_id, run_ocr=None):
 
 
 def batch_extract(context, items, run_ocr=None, start_paused=False):
+    if not _is_logged_in(context):
+        raise PipelineConflict("请先登录课程录播")
     ocr_enabled = context.registry.is_enabled("ocr")
     if run_ocr and not ocr_enabled:
         raise PipelineConflict("OCR 插件未启用")
